@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>netstandard2.1;net8.0</TargetFrameworks>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <PackageId>MetaRPC.TradeLocker</PackageId>
+    <AssemblyName>MetaRPC.TradeLocker</AssemblyName>
+    <RootNamespace>MetaRPC.TradeLocker</RootNamespace>
+    <Version>0.1.0</Version>
+    <Authors>MetaRPC</Authors>
+    <Description>C# / .NET SDK for the MetaRPC TradeLocker API: accounts, quotes, history, streaming and trading over gRPC.</Description>
+    <PackageProjectUrl>https://mrpc.pro</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/MetaRPC/CSharpTradeLocker</RepositoryUrl>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="../README.md" Pack="true" PackagePath="/" />
+    <PackageReference Include="Google.Protobuf" Version="3.30.0" />
+    <PackageReference Include="Grpc.Net.Client" Version="2.71.0" />
+    <PackageReference Include="System.Text.Json" Version="8.0.5" />
+  </ItemGroup>
+
+</Project>

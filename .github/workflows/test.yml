@@ -1,0 +1,24 @@
+name: Test & Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-dotnet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: dotnet build MetaRPC.CSharpTradeLocker.csproj -c Release
+      - run: dotnet test tests/MetaRPC.CSharpTradeLocker.Tests/MetaRPC.CSharpTradeLocker.Tests.csproj -c Release

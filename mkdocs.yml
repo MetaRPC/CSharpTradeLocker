@@ -1,0 +1,20 @@
+site_name: CSharpTradeLocker SDK Documentation
+site_url: https://metarpc.github.io/CSharpTradeLocker/
+site_description: C# SDK for the MetaRPC TradeLocker API
+repo_name: MetaRPC/CSharpTradeLocker
+repo_url: https://github.com/MetaRPC/CSharpTradeLocker
+edit_uri: edit/main/docs/
+theme:
+  name: material
+markdown_extensions:
+  - admonition
+  - tables
+  - pymdownx.highlight
+  - pymdownx.superfences
+nav:
+  - Home: index.md
+  - Sign in: sign-in.md
+  - Account data: account-data.md
+  - Trading: trading.md
+  - Streams: streams.md
+  - Errors: errors.md
