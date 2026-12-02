@@ -215,7 +215,10 @@ namespace MetaRPC.TradeLocker
         internal ConnectStoppedException(string connectionId, System.Threading.CancellationToken token) : base("You cancelled Connect. The connection may still open; Disconnect waits for it.", token) => ConnectionId = connectionId;
     }
 
-    /// <summary>You cancelled a helper. Nothing was left unknown: everything it did is in <see cref="Results"/> or <see cref="Result"/>.</summary>
+    /// <summary>
+    /// You cancelled a helper, and no outcome is unknown: everything it did is in <see cref="Results"/> or <see cref="Result"/>. A close in there can still be
+    /// SUBMITTED (the broker took it and has not settled it): WaitForResultAsync settles it.
+    /// </summary>
     public sealed class TradeStoppedException : OperationCanceledException
     {
         /// <summary>What <c>CloseAllAsync</c> did before it stopped. Positions with Attempted false were not touched.</summary>

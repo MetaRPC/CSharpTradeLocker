@@ -166,14 +166,21 @@ namespace MetaRPC.TradeLocker
                 try { command = await WaitForResultAsync(command, timeout, ct: ct).ConfigureAwait(false); }
                 catch (ApiException) when (!Account.IsClosed) { }
                 var result = await FindPosition(command, request, before, link, ct).ConfigureAwait(false);
-                if (ct.IsCancellationRequested) throw new TradeStoppedException(Array.Empty<CloseResult>(), result, ct);
+                if (ct.IsCancellationRequested) return Stopped(result, request.ClientRequestId, link, ct);
                 return result;
             }
-            catch (Exception e) when (!(e is TradeStoppedException))
+            catch (Exception e) when (!(e is TradeStoppedException) && !(e is TradeOutcomeUnknownException { Result: { } }))
             {
                 var cause = e.InnerException as RpcException ?? new RpcException(new Status(e is OperationCanceledException ? StatusCode.Cancelled : (e as ApiException)?.StatusCode ?? StatusCode.Unknown, e.Message, e));
                 throw new TradeOutcomeUnknownException("OrderSend", request.ClientRequestId, link, cause, false) { Result = new TradeResult(command, null, Array.Empty<Position>(), e as ApiException ?? new ApiException("STOPPED", "STOPPED: " + e.Message, StatusCode.Cancelled, e)) };
             }
+        }
+
+        /// <summary>The caller stopped. "Stopped" only when the order's result is final; otherwise its outcome is unknown.</summary>
+        internal static TradeResult Stopped(TradeResult result, string requestId, Link link, CancellationToken ct)
+        {
+            if (IsFinal(result.Command.State)) throw new TradeStoppedException(Array.Empty<CloseResult>(), result, ct);
+            throw new TradeOutcomeUnknownException("OrderSend", requestId, link, new RpcException(new Status(StatusCode.Cancelled, "you stopped before the result was final")), false) { Result = result };
         }
 
         private async Task<TradeResult> FindPosition(Command command, PlaceOrderRequest request, ILookup<string, (string Side, decimal? Size)> before, Link link, CancellationToken ct)

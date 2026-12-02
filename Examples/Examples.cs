@@ -7,8 +7,9 @@ namespace MetaRPC.CSharpTradeLocker.Examples;
 
 /// <summary>
 /// Turns Ctrl+C and SIGTERM into a cancelled token, so that the program cleans up. Without this it would end at once and skip its finally blocks.
-/// A closed window is different: Windows ends the program about 5 seconds later, whatever it does. So the warnings come first, and then closing the
-/// position and disconnecting are tried at the same time. On a slow link they may not finish; that is what the warnings are for.
+/// A closed window is different: Windows ends the program about 5 seconds later, whatever it does. So the warnings come first, then the close is sent, and
+/// the disconnect when the close is answered or 2 seconds later. (Not both at once: a disconnect can overtake a close that waits behind another trade.
+/// The service would then refuse the close.) On a slow link this may not finish; that is what the warnings are for.
 /// </summary>
 public sealed class Stopper : IDisposable
 {
@@ -36,11 +37,14 @@ public sealed class Stopper : IDisposable
         Say.Line("Stopping at once.");
         if (Held is { MaybeOpen: true } held) Say.Line(held.Warning); else held = null!;
         foreach (var id in Account?.ConnectionIds ?? Array.Empty<string>()) Say.Line($"WARNING: connection {id} may still be open and billed. Disconnect it later with this id.");
+        var close = held?.StartClose(); // first, and only once
         _ = Task.Run(_stop.Cancel);
-        var work = new List<Task>();
-        if (held?.Close is { } close && held.TryClose()) work.Add(Task.Run(close));
-        if (Account is { } account) work.Add(Task.Run(async () => { await Task.Delay(200); await account.DisconnectAllAsync(); })); // the close is on its way by then
-        try { if (Task.WaitAll(work.ToArray(), TimeSpan.FromSeconds(4))) Say.Line("Closed what could be closed. Disconnected."); } catch (AggregateException) { }
+        var disconnect = Task.Run(async () =>
+        {
+            if (close != null) await Task.WhenAny(close, Task.Delay(2000));
+            if (Account is { } account) await account.DisconnectAllAsync();
+        });
+        try { if (Task.WaitAll(new[] { close ?? Task.CompletedTask, disconnect }, TimeSpan.FromSeconds(4))) Say.Line("Closed what could be closed. Disconnected."); } catch (AggregateException) { }
     }
 
     public async Task RunAsync(Func<CancellationToken, Task> example)
@@ -56,13 +60,16 @@ public sealed class Stopper : IDisposable
 /// <summary>The position the trading example holds, or may hold.</summary>
 public sealed class Held
 {
-    private int _closing;
+    private readonly object _gate = new();
+    private Task? _closing;
     public volatile bool MaybeOpen;
     public volatile string Id = "";
     /// <summary>Sends the close. Null until it is known which units are ours.</summary>
     public Func<Task>? Close;
-    /// <summary>True once only: a close is never sent twice.</summary>
-    public bool TryClose() => Interlocked.Exchange(ref _closing, 1) == 0;
+    /// <summary>Starts the close, once only: a close is never sent twice. Returns the running one if there is one, and null when it is not known what to close.</summary>
+    public Task? StartClose() { lock (_gate) return _closing ??= Close is { } close ? Task.Run(close) : null; }
+    /// <summary>The close that was started, or null.</summary>
+    public Task? Closing { get { lock (_gate) return _closing; } }
     public string Warning => Id.Length > 0 ? $"WARNING: position {Id} may still be open. Check it at the broker." : "WARNING: a position may be open. Check your positions at the broker.";
 }
 
@@ -194,7 +201,7 @@ public static class Trading
             if (bought.Command.State is CommandState.Rejected or CommandState.ExpiredBeforeDispatch) { held.MaybeOpen = false; return; }
             if (bought.Position is not { } position) return; // not known to be ours: close nothing, change nothing
             held.Id = position.Id;
-            if (bought.Filled is { } units2) held.Close = () => sugar.CloseAsync(position.Id, units2);
+            if (bought.Filled is { } units2) held.Close = () => StepAsync("close", service, () => sugar.CloseAsync(position.Id, units2));
 
             // Never touch the stop of an older position, and protect only while nobody asked us to stop.
             if (!bought.ExistedBefore && !stop.IsCancellationRequested)
@@ -205,7 +212,7 @@ public static class Trading
                 });
             if (bought.Filled is not { } mine) { Say.Line("It cannot be told which units are from this order, so nothing is closed."); return; }
             // Close once, also when the stop loss was refused or somebody pressed Ctrl+C. No token here: this must still go out.
-            if (held.TryClose()) await StepAsync("close", service, () => sugar.CloseAsync(position.Id, mine));
+            await held.StartClose()!;
 
             for (var i = 0; i < 10 && held.MaybeOpen; i++)
             {
@@ -222,6 +229,7 @@ public static class Trading
         finally
         {
             if (held.MaybeOpen) Say.Line(held.Warning);
+            if (held.Closing is { } closing) await Task.WhenAny(closing, Task.Delay(2000)); // a disconnect must not overtake it
             await Shared.DisconnectAsync(account);
         }
     }

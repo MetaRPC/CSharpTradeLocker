@@ -94,8 +94,14 @@ namespace MetaRPC.TradeLocker
         /// </summary>
         public async Task<IReadOnlyList<CloseResult>> CloseAllAsync(string? symbol = null, CancellationToken ct = default)
         {
-            var account = Service.Account; var link = account.Current; var done = new List<CloseResult>(); var stop = false; TradeOutcomeUnknownException? lost = null; var lastSent = "";
-            foreach (var p in await Service.PositionsAsync(symbol, link, ct).ConfigureAwait(false))
+            var link = Service.Account.Current;
+            return await CloseEachAsync(await Service.PositionsAsync(symbol, link, ct).ConfigureAwait(false), link, ct).ConfigureAwait(false);
+        }
+
+        internal async Task<IReadOnlyList<CloseResult>> CloseEachAsync(IEnumerable<Position> positions, Link link, CancellationToken ct)
+        {
+            var account = Service.Account; var done = new List<CloseResult>(); var stop = false; TradeOutcomeUnknownException? lost = null; var lastSent = "";
+            foreach (var p in positions)
             {
                 if (stop || ct.IsCancellationRequested || account.IsClosed) { done.Add(new CloseResult(p.Id, "", null, null, false)); continue; }
                 var requestId = TradeLockerAccount.RequestId("");
@@ -109,12 +115,16 @@ namespace MetaRPC.TradeLocker
                 }
                 done.Add(result);
                 if (result.Attempted) lastSent = requestId;
+                // An answer can be "unknown" too. A stop after it must not look like "everything is known".
+                if (result.Command?.State == CommandState.ExecutionUnknown)
+                    lost = new TradeOutcomeUnknownException("PositionClose", requestId, link, new RpcException(new Status(StatusCode.Cancelled, "you stopped after an answer with an unknown outcome")), false);
                 stop = result.IsUnknown;
             }
             if (!ct.IsCancellationRequested && !account.IsClosed) return done;
             // A stop is never swallowed by a normal return, and no result is lost.
             if (lost != null) { lost.Results = done; throw lost; }
             if (ct.IsCancellationRequested) throw new TradeStoppedException(done, null, ct);
+            if (lastSent.Length == 0) throw TradeLockerAccount.Closed("PositionClose", "", link.Id); // disposed before anything was sent
             throw new TradeOutcomeUnknownException("PositionClose", lastSent, link, new RpcException(new Status(StatusCode.Cancelled, "the account object was disposed")), false) { Results = done };
         }
 

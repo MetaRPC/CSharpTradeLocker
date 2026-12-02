@@ -906,15 +906,78 @@ public sealed class AccountTests : IAsyncLifetime
         Assert.Equal(e.ClientRequestId, e.Results[1].ClientRequestId); Assert.Equal(2, _state.Closes.Count);
     }
 
-    [Fact]
-    public async Task CancellingCloseAllBetweenTwoClosesThrowsWithAllResults()
+    // CloseAll walks over the positions one by one. These tests hand it a list that does something between two of them: an exact moment, no clock.
+    private static IEnumerable<Position> Walk(params object[] steps) { foreach (var s in steps) if (s is Position p) yield return p; else ((Action)s)(); }
+    private async Task<IReadOnlyList<CloseResult>> CloseEach(TradeLockerAccount a, IEnumerable<Position> positions, CancellationToken ct)
     {
-        // Between the two closes there are many positions that need no call, so there is time to stop in between.
-        _state.Positions.Add(Pos("p1")); for (var i = 0; i < 60000; i++) _state.Positions.Add(Pos("n" + i, size: null)); _state.Positions.Add(Pos("p2")); using var stop = new CancellationTokenSource();
-        using var slow = new TradeLockerAccount("key-1", "http://localhost", null, new Pause(_app.GetTestServer().CreateHandler(), path => { if (path.EndsWith("PositionClose")) stop.CancelAfter(15); }));
-        var e = await Assert.ThrowsAsync<TradeStoppedException>(() => new TradeLockerSugar(slow).CloseAllAsync(null, stop.Token));
-        Assert.Equal(60002, e.Results.Count); Assert.True(e.Results[0].Attempted); Assert.False(e.Results[^1].Attempted); Assert.Equal(CommandState.Completed, e.Results[0].Command!.State); Assert.Single(_state.Closes);
+        var link = typeof(TradeLockerAccount).GetProperty("Current", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(a);
+        return await (Task<IReadOnlyList<CloseResult>>)typeof(TradeLockerSugar).GetMethod("CloseEachAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(new TradeLockerSugar(a), new[] { positions, link!, ct })!;
+    }
+
+    [Theory]
+    [InlineData(false)] [InlineData(true)]
+    public async Task CancellingCloseAllBetweenTwoClosesThrowsWithAllResults(bool afterTheLast)
+    {
+        using var stop = new CancellationTokenSource(); Action cancel = stop.Cancel;
+        var e = await Assert.ThrowsAsync<TradeStoppedException>(() => CloseEach(_account, afterTheLast ? Walk(Pos("p1"), Pos("p2"), cancel) : Walk(Pos("p1"), cancel, Pos("p2")), stop.Token));
+        Assert.Equal(new[] { true, afterTheLast }, e.Results.Select(x => x.Attempted)); Assert.Equal(afterTheLast ? 2 : 1, _state.Closes.Count); // nothing left the program after the stop
+        Assert.All(e.Results.Where(x => x.Attempted), x => Assert.Equal(CommandState.Completed, x.Command!.State)); Assert.Equal(_state.Closes.Select(x => x.ClientRequestId), e.Results.Where(x => x.Attempted).Select(x => x.ClientRequestId));
         Assert.IsAssignableFrom<OperationCanceledException>(e); // the caller's own stop goes on
+    }
+
+    [Fact]
+    public async Task CancellingBeforeTheFirstCloseSendsNothing()
+    {
+        using var stop = new CancellationTokenSource(); var e = await Assert.ThrowsAsync<TradeStoppedException>(() => CloseEach(_account, Walk((Action)stop.Cancel, Pos("p1")), stop.Token));
+        Assert.False(Assert.Single(e.Results).Attempted); Assert.Empty(_state.Closes);
+    }
+
+    [Theory]
+    [InlineData("leaving")] [InlineData("at the service")] [InlineData("answered")]
+    public async Task CancellingDuringACloseIsUnknownWhereverTheCloseIs(string where)
+    {
+        // "leaving": cut before it left the program. The SDK cannot know that, so unknown is right. "at the service": it got there. "answered": the answer is on its way back.
+        using var stop = new CancellationTokenSource(); var n = 0; Action<string> cut = path => { if (path.EndsWith("PositionClose") && ++n == 2) stop.Cancel(); };
+        using var a = new TradeLockerAccount("key-1", "http://localhost", null, where == "leaving" ? new Before(_app.GetTestServer().CreateHandler(), cut) : where == "answered" ? new Pause(_app.GetTestServer().CreateHandler(), cut) : _app.GetTestServer().CreateHandler());
+        if (where == "at the service") _state.OnClose = r => { if (r.PositionId == "p2") { stop.Cancel(); Thread.Sleep(50); } return new Command { State = CommandState.Completed }; };
+        var e = await Assert.ThrowsAsync<TradeOutcomeUnknownException>(() => CloseEach(a, Walk(Pos("p1"), Pos("p2"), Pos("p3")), stop.Token));
+        Assert.Equal(new[] { "p1", "p2" }.Take(where == "leaving" ? 1 : 2), _state.Closes.Select(x => x.PositionId)); // what really got there
+        Assert.Equal(new[] { true, true, false }, e.Results.Select(x => x.Attempted)); Assert.Equal(new[] { false, true, false }, e.Results.Select(x => x.IsUnknown)); Assert.Equal(e.ClientRequestId, e.Results[1].ClientRequestId);
+        if (where != "leaving") Assert.Equal(e.ClientRequestId, _state.Closes.Last().ClientRequestId);
+    }
+
+    [Theory]
+    [InlineData(CommandState.ExecutionUnknown, true)] [InlineData(CommandState.Completed, false)] [InlineData(CommandState.Submitted, false)] [InlineData(CommandState.Rejected, false)]
+    public async Task AStopAfterAnAnswerIsStoppedOnlyWhenNothingIsUnknown(CommandState state, bool unknown)
+    {
+        using var stop = new CancellationTokenSource(); _state.OnClose = _ => new Command { State = state };
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => CloseEach(_account, Walk(Pos("p1"), (Action)stop.Cancel, Pos("p2")), stop.Token)); Assert.Single(_state.Closes);
+        if (!unknown) { Assert.Equal(state, Assert.IsType<TradeStoppedException>(e).Results[0].Command!.State); return; }
+        var lost = Assert.IsType<TradeOutcomeUnknownException>(e); Assert.Equal((_state.Closes.Single().ClientRequestId, "PositionClose"), (lost.ClientRequestId, lost.Operation)); Assert.Equal(new[] { true, false }, lost.Results.Select(x => x.Attempted)); Assert.True(lost.Results[0].IsUnknown);
+    }
+
+    [Fact]
+    public async Task DisposingBetweenTwoClosesLosesNothing()
+    {
+        var a = New(); var e = await Assert.ThrowsAsync<TradeOutcomeUnknownException>(() => CloseEach(a, Walk(Pos("p1"), (Action)a.Dispose, Pos("p2")), default));
+        Assert.Equal(_state.Closes.Single().ClientRequestId, e.ClientRequestId); Assert.Equal(new[] { true, false }, e.Results.Select(x => x.Attempted));
+        var b = New(); Assert.Equal("CLIENT_CLOSED", (await Assert.ThrowsAsync<ApiException>(() => CloseEach(b, Walk((Action)b.Dispose, Pos("p1")), default))).Code); Assert.Single(_state.Closes); // nothing was sent: no outcome is unknown
+    }
+
+    [Theory]
+    [InlineData(CommandState.Completed, true)] [InlineData(CommandState.Rejected, true)] [InlineData(CommandState.Submitted, false)] [InlineData(CommandState.ExecutionUnknown, false)] [InlineData(CommandState.Dispatching, false)]
+    public void AStoppedOrderIsStoppedOnlyWhenItsResultIsFinal(CommandState state, bool final)
+    {
+        var assembly = typeof(TradeLockerAccount).Assembly; var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+        var result = Activator.CreateInstance(typeof(TradeResult), flags, null, new object?[] { new Command { State = state }, null, Array.Empty<Position>(), null, false, null, null }, null)!; var link = typeof(TradeLockerAccount).GetProperty("Current", flags)!.GetValue(_account)!;
+        var e = Assert.Throws<System.Reflection.TargetInvocationException>(() => typeof(TradeLockerService).GetMethod("Stopped", flags)!.Invoke(null, new[] { result, "my-request-1", link, CancellationToken.None })).InnerException!;
+        if (final) Assert.Same(result, Assert.IsType<TradeStoppedException>(e).Result); else { var lost = Assert.IsType<TradeOutcomeUnknownException>(e); Assert.Same(result, lost.Result); Assert.Equal("my-request-1", lost.ClientRequestId); }
+    }
+
+    /// <summary>Calls back before a request leaves the program.</summary>
+    private sealed class Before(HttpMessageHandler inner, Action<string> before) : DelegatingHandler(inner)
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct) { before(r.RequestUri!.AbsolutePath); return base.SendAsync(r, ct); }
     }
 
     [Fact]
@@ -991,7 +1054,7 @@ public sealed class AccountTests : IAsyncLifetime
         _state.StreamScript.Add(async (w, _) => { await w.WriteAsync(new StreamEvent()); throw new RpcException(Bad(StatusCode.Unavailable)); }); // 0.5 s again
         _state.StreamScript.Add(Events); var clock = System.Diagnostics.Stopwatch.StartNew(); var at = new List<double>(); _account.StreamReconnecting += _ => at.Add(clock.Elapsed.TotalSeconds);
         var n = 0; await foreach (var _ in _account.OnTradeAsync()) if (++n == 2) break;
-        Assert.Equal(3, at.Count); Assert.InRange(at[1] - at[0], 0.45, 0.95); Assert.InRange(at[2] - at[1], 0.95, 1.9); Assert.InRange(clock.Elapsed.TotalSeconds - at[2], 0.45, 0.95);
+        Assert.Equal(3, at.Count); Assert.InRange(at[1] - at[0], 0.45, 1.9); Assert.InRange(at[2] - at[1], 0.95, 1.9); Assert.InRange(clock.Elapsed.TotalSeconds - at[2], 0.45, 1.9); // without growth the second is 0.5, without a new start the third is 2
     }
 
     [Fact]
@@ -1007,8 +1070,15 @@ public sealed class AccountTests : IAsyncLifetime
     [Fact]
     public async Task ASlowReaderIsNotASilentStream()
     {
-        _account.StreamSilence = Ms(300); _state.StreamScript.Add(Events); var told = 0; _account.StreamReconnecting += _ => told++; var n = 0; ulong last = 0;
-        await foreach (var e in _account.OnTradeAsync()) { if (n > 0) Assert.True(e.Sequence > last + 10, "got the old event " + e.Sequence + " after " + last); last = e.Sequence; await Task.Delay(700); if (++n == 4) break; }
+        // The loop holds one event until the service has sent 60 more, and for twice the time limit. Counted, so a slow computer changes nothing.
+        ulong sent = 0; _state.StreamScript.Add(async (w, c) => { for (ulong i = 1; !c.CancellationToken.IsCancellationRequested; i++) { await w.WriteAsync(new StreamEvent { Sequence = i }); Volatile.Write(ref sent, i); await Task.Delay(20); } });
+        _account.StreamSilence = Ms(1500); var told = 0; _account.StreamReconnecting += _ => told++; ulong last = 0; var n = 0;
+        await foreach (var e in _account.OnTradeAsync())
+        {
+            if (n > 0) Assert.True(e.Sequence > last + 20, "got the old event " + e.Sequence + " after " + last);
+            if (++n == 3) break;
+            last = e.Sequence; await Task.Delay(3000); for (var i = 0; i < 600 && Volatile.Read(ref sent) < last + 60; i++) await Task.Delay(50);
+        }
         Assert.Equal(0, told);
     }
 
@@ -1447,10 +1517,12 @@ public sealed class AccountTests : IAsyncLifetime
     [InlineData(false, true)] [InlineData(true, true)] [InlineData(false, false)]
     public async Task AStoppedConnectRunsOnAndDisconnectWaitsForIt(bool trial, bool all)
     {
-        RealDisconnect(); _state.ServiceChoosesIds = trial; using var a = trial ? New() : New(id: Fixed); using var stop = new CancellationTokenSource(200); _state.OnConnect = () => Task.Delay(1500); var clock = System.Diagnostics.Stopwatch.StartNew();
-        var e = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => a.ConnectAsync("42", "grant-1", stop.Token)); Assert.True(clock.ElapsedMilliseconds < 1200, "the stop had to wait");
+        // The service holds the Connect until the test lets go. The stop comes while it holds it.
+        RealDisconnect(); _state.ServiceChoosesIds = trial; using var a = trial ? New() : New(id: Fixed); using var stop = new CancellationTokenSource(); var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); _state.OnConnect = () => { stop.Cancel(); return hold.Task; };
+        var e = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => a.ConnectAsync("42", "grant-1", stop.Token).WaitAsync(TimeSpan.FromSeconds(20))); // the stop did not have to wait
         Assert.Equal(Assert.Single(a.ConnectionIds), Assert.IsType<ConnectStoppedException>(e).ConnectionId);
-        if (all) Assert.Empty(await a.DisconnectAllAsync()); else await a.DisconnectAsync();
+        var close = all ? a.DisconnectAllAsync() : a.DisconnectAsync(); await Task.Delay(500); Assert.False(close.IsCompleted); Assert.Empty(_state.IdsOf("Disconnect")); hold.SetResult(); // it waits for the Connect
+        await close; if (close is Task<IReadOnlyList<string>> errors) Assert.Empty(await errors);
         Assert.False(_state.ConnectAborted); Assert.Empty(_state.Open); Assert.Empty(a.ConnectionIds); Assert.Equal(trial ? "service-1" : Fixed, Assert.Single(_state.IdsOf("Disconnect")));
         Assert.Equal(new[] { "Connect", "Opened", "Disconnect" }, _state.Calls.Select(x => x.Method)); Assert.Equal(trial ? "" : Fixed, a.Id);
     }
@@ -1458,7 +1530,7 @@ public sealed class AccountTests : IAsyncLifetime
     [Fact]
     public async Task AStoppedConnectDoesNotBecomeTheCurrentConnectionAndIsUsedByTheNextOne()
     {
-        await SignIn(); var one = _account.Id; using var stop = new CancellationTokenSource(100); _state.OnConnect = () => Task.Delay(400);
+        await SignIn(); var one = _account.Id; using var stop = new CancellationTokenSource(); _state.OnConnect = () => { stop.Cancel(); return Task.Delay(400); };
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _account.ConnectAsync("43", null, stop.Token)); await Task.Delay(900); Assert.Equal(one, _account.Id); Assert.Equal(2, _account.ConnectionIds.Count);
         _state.OnConnect = null; var two = await Connect("43"); Assert.Contains(two, _account.ConnectionIds); Assert.Equal(2, _account.ConnectionIds.Count);
     }
@@ -1466,8 +1538,8 @@ public sealed class AccountTests : IAsyncLifetime
     [Fact]
     public async Task AStoppedConnectThatIsRefusedLeavesNothing()
     {
-        await Authenticate(); _state.FailConnect = 1; _state.ConnectStatus = Bad(StatusCode.ResourceExhausted, "SESSION_LIMIT_REACHED: 100"); using var stop = new CancellationTokenSource(100); _state.OnConnect = () => Task.Delay(400);
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _account.ConnectAsync("42", null, stop.Token)); Assert.Single(_account.ConnectionIds);
+        await Authenticate(); _state.FailConnect = 1; _state.ConnectStatus = Bad(StatusCode.ResourceExhausted, "SESSION_LIMIT_REACHED: 100"); using var stop = new CancellationTokenSource(); var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); _state.OnConnect = () => { stop.Cancel(); return hold.Task; };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _account.ConnectAsync("42", null, stop.Token)); Assert.Single(_account.ConnectionIds); hold.SetResult();
         Assert.Empty(await _account.DisconnectAllAsync()); Assert.Empty(_account.ConnectionIds); Assert.Empty(_state.IdsOf("Disconnect"));
     }
 
@@ -1548,13 +1620,14 @@ public sealed class AccountTests : IAsyncLifetime
     [Fact]
     public async Task QuotesKeepTheNewestOfEachSymbol()
     {
+        var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _state.StreamScript.Add(async (w, c) =>
         {
             for (ulong i = 1; i <= 50; i++) foreach (var s in new[] { "7", "8" }) await w.WriteAsync(new StreamEvent { Sequence = i, Quote = new Quote { SymbolId = s, TimestampMs = (long)i } });
-            await Silence(w, c);
+            sent.SetResult(); await Silence(w, c);
         });
         var seen = new List<(string, ulong)>();
-        await foreach (var e in _account.OnQuotesAsync(new[] { "7", "8" })) { seen.Add((e.Quote.SymbolId, e.Sequence)); if (seen.Count == 1) await Task.Delay(700); if (seen.Count(x => x.Item2 == 50) == 2) break; }
+        await foreach (var e in _account.OnQuotesAsync(new[] { "7", "8" })) { seen.Add((e.Quote.SymbolId, e.Sequence)); if (seen.Count == 1) { await sent.Task.WaitAsync(TimeSpan.FromSeconds(20)); await Task.Delay(1000); } if (seen.Count(x => x.Item2 == 50) == 2) break; }
         Assert.True(seen.Count <= 4, string.Join(" ", seen)); Assert.Contains(("7", 50UL), seen); Assert.Contains(("8", 50UL), seen);
     }
 

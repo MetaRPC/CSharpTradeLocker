@@ -59,7 +59,7 @@ They read `TRADELOCKER_EMAIL`, `TRADELOCKER_PASSWORD` and `TRADELOCKER_SERVER`.
 
 **Ctrl+C.** Without a handler, .NET ends your program at once and skips every `finally` block. The connection then stays open and is billed. The examples catch Ctrl+C and SIGTERM (class `Stopper`): before the buy nothing is sent any more; after the buy the example tries once to close it, disconnects, and prints a `WARNING` if a position or a connection may still be open.
 
-**A closed window** gives less time: Windows ends a program about 5 seconds after its window is closed. The example prints its warnings first and then tries to close and to disconnect at the same time. On a slow link the position or the connection can stay open. Use Ctrl+C when you can.
+**A closed window** gives less time: Windows ends a program about 5 seconds after its window is closed. The example prints its warnings first, then sends the close, and disconnects when the close is answered or 2 seconds later. On a slow link, or when the close waits behind another trade, the position or the connection can stay open. Use Ctrl+C when you can.
 
 ## Three layers
 
